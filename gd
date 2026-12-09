@@ -6609,9 +6609,14 @@ local PlayerGui = (function()
 	return LocalPlayer:WaitForChild("PlayerGui")
 end)()
 
--- Re-running the script destroys the previous instance (no duplicate GUI / leaks)
+-- Re-running the script REUSES the GUI that is already open (no new GUI, no cinematic loader again).
+-- To force a fresh GUI after you update this file: _G.__XiZenForceReload = true  (then load it again)
 do
 	local previous = _G.__XiZen
+	if previous and type(previous.RegisterFeature) == "function" and not _G.__XiZenForceReload then
+		return
+	end
+	_G.__XiZenForceReload = nil
 	if previous and type(previous.Destroy) == "function" then
 		pcall(previous.Destroy, true)
 	end
@@ -18588,6 +18593,16 @@ local function buildWindow()
 			pos = UDim2.fromOffset(8, 4), size = UDim2.new(1, -17, 0, FOOT_H - 8),
 		})
 
+		-- runtime side tabs (API.AddPage / RegisterFeature{ NewTab = true }): rows go under Quick Action
+		W.extraTabs = 0
+		W.addNavTab = function(o)
+			W.extraTabs += 1
+			return makeRow(navList, {
+				name = o.name, label = o.label, icon = o.icon, glyph = o.glyph, iconSize = 16, iconX = 8, labelX = 32,
+				order = 5 + W.extraTabs, h = HEAD_H,
+			})
+		end
+
 		-- aliases kept for older code
 		W.tabY["HOME"] = 0
 		W.tabY["GENERAL"] = 0
@@ -26100,11 +26115,26 @@ local API = {
 		Toast.push(tostring(title), tostring(message), true)
 	end,
 	CheckForUpdates = checkLatestVersion,
+	HasPage = function(name) return W.pages[tostring(name)] ~= nil end,
+	HasFeature = function(id) return registeredFeatures[tostring(id)] ~= nil end,
 }
 
 -- Add custom controls to an existing page (GENERAL, VISUALS, SETTINGS, etc.).
 -- Example: _G.__XiZen.RegisterFeature({ Id="MyPanel", Page="GENERAL", Section="My Tools",
 --   Build=function(page, ctx) ctx.UI.button(page, {Name="Test", Callback=function() ctx.API.Notify("Test", "Ready") end}) end })
+-- Create a new side tab + page for your script. Returns true when the page exists afterwards.
+-- Example: _G.__XiZen.AddPage("MYSCRIPT", { Label = "My Script", Icon = "zap", Glyph = "⚡" })
+function API.AddPage(name, o)
+	o = o or {}
+	name = tostring(name)
+	if W.pages[name] then return true end
+	if state.destroyed or not W.addNavTab then return false, "GUI is not ready yet" end
+	Window.addPage(name)
+	W.addNavTab({ name = name, label = tostring(o.Label or name), icon = o.Icon or "sliders", glyph = o.Glyph or "✦" })
+	if Window.refreshNav then Window.refreshNav(false) end
+	return true
+end
+
 function API.RegisterFeature(definition)
 	if type(definition) ~= "table" or type(definition.Build) ~= "function" then
 		return false, "Expected a definition table with a Build function"
@@ -26114,6 +26144,10 @@ function API.RegisterFeature(definition)
 	if id == "" then return false, "Feature Id or Name is required" end
 	if registeredFeatures[id] then return false, "Feature is already registered: " .. id end
 	local pageRecord = W.pages[pageName]
+	if (not pageRecord or not pageRecord.scroll) and definition.NewTab and W.addNavTab then
+		API.AddPage(pageName, { Label = definition.TabLabel, Icon = definition.TabIcon, Glyph = definition.TabGlyph })
+		pageRecord = W.pages[pageName]
+	end
 	if not pageRecord or not pageRecord.scroll then
 		if state.destroyed then return false, "XiZen has already been unloaded" end
 		-- The public API can be called immediately after loadstring; queue until boot creates pages.
@@ -26351,6 +26385,9 @@ local function boot()
 	for id, definition in pairs(pendingFeatures) do
 		registeredFeatures[id] = nil
 		local requestedPage = tostring(definition.Page or "GENERAL")
+		if not W.pages[requestedPage] and definition.NewTab then
+			API.AddPage(requestedPage, { Label = definition.TabLabel, Icon = definition.TabIcon, Glyph = definition.TabGlyph })
+		end
 		if not W.pages[requestedPage] then
 			warn("[XiZen] queued feature " .. tostring(id) .. " skipped: unknown page " .. requestedPage)
 		else

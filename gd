@@ -6886,6 +6886,7 @@ local Adaptive = { mode = "PC", actions = {}, byId = {}, buttons = {} }
 
 local state = {
 	destroyed = false,
+	unloading = false,
 	visible = false,
 	minimized = false,
 	loading = true,
@@ -7046,6 +7047,9 @@ function Persistence.load()
 end
 
 function Persistence.save()
+	if state.unloading then
+		return true, "skipped" -- never save the "everything switched off" state made during unload
+	end
 	local data = table.clone(Store.values)
 	if hasFileApi then
 		local ok, err = pcall(function()
@@ -7102,7 +7106,7 @@ end
 do
 	local pending = false
 	maid:Give(Store.subscribeAny(function()
-		if not Store.get("AutoSave") or pending then
+		if not Store.get("AutoSave") or pending or state.unloading then
 			return
 		end
 		pending = true
@@ -7979,6 +7983,9 @@ function Toast.applyPosition()
 end
 
 function Toast.push(title, message, force)
+	if state.unloading then
+		return
+	end
 	Status.set(title .. ": " .. message)
 	History.add(title, message)
 	if state.destroyed or not Toast.container then
@@ -26165,17 +26172,68 @@ function API.RegisterFeature(definition)
 		return false, tostring(cleanupOrError)
 	end
 	registeredFeatures[id] = type(cleanupOrError) == "function" and cleanupOrError or true
-	Toast.push("Feature Added", id .. " added to " .. pageName, true)
+	-- (no "Feature Added" toast any more)
 	return true
 end
 
+-- Hooks for external scripts (ESP / Emote / Main ...) so UNLOAD can stop them too.
+--   _G.__XiZen.OnUnload(function() ... end)   -> runs once when XiZen unloads
+--   _G.__XiZen.Track(connectionOrInstanceOrFunction) -> disconnected/destroyed/called on unload
+--   _G.__XiZen.IsAlive()                      -> use in your own loops: while API.IsAlive() do ... end
+local unloadCallbacks = {}
+local externalMaid = Maid.new()
+function API.OnUnload(fn)
+	if type(fn) ~= "function" then return function() end end
+	if state.destroyed then pcall(fn) return function() end end
+	table.insert(unloadCallbacks, fn)
+	return function()
+		local i = table.find(unloadCallbacks, fn)
+		if i then table.remove(unloadCallbacks, i) end
+	end
+end
+function API.Track(item)
+	if state.destroyed then
+		-- already unloaded: clean immediately
+		local m = Maid.new(); m:Give(item); m:Clean()
+		return item
+	end
+	return externalMaid:Give(item)
+end
+function API.IsAlive()
+	return not state.destroyed and not state.unloading
+end
+
 local function finishDestroy()
-	state.destroyed = true
-	Anim.cancelAll()
+	if state.destroyed then
+		return
+	end
+	state.unloading = true -- blocks toasts + auto-save from here on
+
+	-- 1) tell external scripts to stop
+	for _, fn in ipairs(table.clone(unloadCallbacks)) do pcall(fn) end
+	table.clear(unloadCallbacks)
+
+	-- 2) switch every ON flag OFF so each toggle's Callback(false) stops its feature
+	--    (ESP, emote, fly, fullbright, ... everything registered through UI.toggle)
+	local onKeys = {}
+	for key, value in pairs(Store.values) do
+		if value == true then table.insert(onKeys, key) end
+	end
+	for _, key in ipairs(onKeys) do pcall(Store.set, key, false) end
+
+	-- 3) clean features registered through RegisterFeature (Build returned a cleanup function)
 	for _, cleanup in pairs(registeredFeatures) do
 		if type(cleanup) == "function" then pcall(cleanup) end
 	end
 	table.clear(registeredFeatures)
+	table.clear(pendingFeatures)
+
+	-- 4) anything external scripts gave to API.Track
+	externalMaid:Clean()
+
+	-- 5) the GUI itself
+	state.destroyed = true
+	Anim.cancelAll()
 	maid:Clean()
 	table.clear(Theme.entries)
 	table.clear(Rgb.regs)
